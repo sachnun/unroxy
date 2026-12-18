@@ -89,11 +89,12 @@ async fn send(
         .body(wreq::Body::wrap_stream(body))
         .expect("request builds");
 
-    let (candidate, response) = forward
-        .transport
-        .request(outgoing)
-        .await
-        .map_err(|err| Error::Forward(err.to_string()))?;
+    let result = if target.sticky {
+        forward.transport.request_sticky(outgoing).await
+    } else {
+        forward.transport.request(outgoing).await
+    };
+    let (candidate, response) = result.map_err(|err| Error::Forward(err.to_string()))?;
     let status = response.status();
     exits.record(&target.host, candidate.tunnel.exit_for(&target.host));
     tracing::info!(

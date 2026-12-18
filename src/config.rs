@@ -15,6 +15,7 @@ pub const STATE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 pub const TUNNEL_REFRESH_COUNT: usize = 1;
 pub const VPN_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const VPN_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const STICKY_COOLDOWN: Duration = Duration::from_secs(300);
 
 pub fn provider_config() -> ProviderConfig {
     ProviderConfig {

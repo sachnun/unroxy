@@ -17,6 +17,12 @@ pub trait Tunnel: Send + Sync + 'static {
     fn is_ready(&self) -> bool;
     fn generation(&self) -> u64;
     fn proxy_url(&self) -> Option<String>;
+    fn sticky_proxy_url(&self) -> Option<String> {
+        self.proxy_url()
+    }
+    fn sticky_rotate(&self, _host: &str) -> bool {
+        false
+    }
     fn dial<'a>(
         &'a self,
         host: &'a str,
@@ -93,19 +99,35 @@ impl ProxyPool {
         })
     }
 
-    pub fn candidates(&self, _target_host: &str) -> Vec<Candidate> {
-        self.filtered(None, _target_host)
+    pub fn candidates(&self, target_host: &str) -> Vec<Candidate> {
+        self.filtered(None, target_host, true)
     }
 
     pub fn candidates_for(&self, protocol: Protocol, target_host: &str) -> Vec<Candidate> {
-        self.filtered(Some(protocol), target_host)
+        self.filtered(Some(protocol), target_host, true)
     }
 
-    fn filtered(&self, protocol: Option<Protocol>, _target_host: &str) -> Vec<Candidate> {
+    pub fn lookup(
+        &self,
+        protocol: Option<Protocol>,
+        target_host: &str,
+        key: &str,
+    ) -> Option<Candidate> {
+        self.filtered(protocol, target_host, false)
+            .into_iter()
+            .find(|candidate| &*candidate.key == key)
+    }
+
+    fn filtered(
+        &self,
+        protocol: Option<Protocol>,
+        _target_host: &str,
+        rotate: bool,
+    ) -> Vec<Candidate> {
         let mut ready = self.local(protocol);
         let children = self.inner.read().expect("pool lock").children.clone();
         for child in children {
-            for candidate in child.filtered(protocol, _target_host) {
+            for candidate in child.filtered(protocol, _target_host, false) {
                 if !ready.iter().any(|known| known.key == candidate.key) {
                     ready.push(candidate);
                 }
@@ -114,7 +136,7 @@ impl ProxyPool {
 
         ready.sort_by_key(|candidate| candidate.priority);
 
-        if ready.len() > 1 {
+        if rotate && ready.len() > 1 {
             let offset =
                 (self.rotation.fetch_add(1, Ordering::Relaxed) % ready.len() as u64) as usize;
             ready.rotate_left(offset);
@@ -155,7 +177,7 @@ impl ProxyPool {
 
     async fn select(&self, protocol: Option<Protocol>, target_host: &str) -> Option<Candidate> {
         loop {
-            let candidates = self.filtered(protocol, target_host);
+            let candidates = self.filtered(protocol, target_host, true);
             if candidates.is_empty() {
                 return None;
             }

@@ -53,6 +53,7 @@ pub struct Target {
     pub host: String,
     pub path: String,
     pub query: String,
+    pub sticky: bool,
 }
 
 impl Target {
@@ -292,6 +293,7 @@ impl Proxy {
 pub struct Route {
     pub region: Option<String>,
     pub protocol: Option<Protocol>,
+    pub sticky: bool,
 }
 
 impl Route {
@@ -446,6 +448,7 @@ async fn absolute(proxy: Arc<Proxy>, request: Request<Incoming>) -> Result<Respo
             .unwrap_or_default(),
         path: uri.path().to_string(),
         query: uri.query().unwrap_or_default().to_string(),
+        sticky: false,
     };
     forward.forward(request, target, &proxy.exits).await
 }
@@ -538,12 +541,18 @@ fn parse_path(uri: &Uri) -> Option<(Route, Target)> {
 
     let mut protocol = None;
     let mut region = None;
-    for _ in 0..2 {
+    let mut sticky = false;
+    for _ in 0..3 {
         let Some((head, tail)) = rest.split_once('/') else {
             break;
         };
         if head.is_empty() || head.contains('.') || head.contains(':') {
             break;
+        }
+        if !sticky && (head == "@" || head.eq_ignore_ascii_case("%40")) {
+            sticky = true;
+            rest = tail;
+            continue;
         }
         if protocol.is_none()
             && let Some(parsed) = Protocol::parse(head)
@@ -588,12 +597,17 @@ fn parse_path(uri: &Uri) -> Option<(Route, Target)> {
     }
 
     Some((
-        Route { region, protocol },
+        Route {
+            region,
+            protocol,
+            sticky,
+        },
         Target {
             scheme: scheme.to_string(),
             host: domain.to_string(),
             path: path.to_string(),
             query: uri.query().unwrap_or_default().to_string(),
+            sticky,
         },
     ))
 }
@@ -640,6 +654,7 @@ fn index_page(proxy: &Proxy, host: Option<&hyper::header::HeaderValue>) -> Respo
     ));
     out.push_str(&format!("  Protocol  curl http://{host}/ssh/ca/ipwho.is\n"));
     out.push_str(&format!("            curl http://{host}/vpn/ca/ipwho.is\n"));
+    out.push_str(&format!("  Sticky    curl http://{host}/@/ipwho.is\n"));
 
     let stats = proxy.stats();
     if !stats.is_empty() {
@@ -791,6 +806,56 @@ mod tests {
         assert_eq!(route.protocol, Some(Protocol::Ssh));
         assert_eq!(route.region, None);
         assert_eq!(target.host, "example.com");
+    }
+
+    #[test]
+    fn parses_sticky_paths() {
+        let uri: Uri = "/@/example.com/path?q=1".parse().expect("uri");
+        let (route, target) = parse_path(&uri).expect("target");
+        assert!(route.sticky);
+        assert!(target.sticky);
+        assert_eq!(route.region, None);
+        assert_eq!(target.host, "example.com");
+        assert_eq!(target.path, "/path");
+        assert_eq!(target.query, "q=1");
+
+        let uri: Uri = "/%40/example.com/path?q=1".parse().expect("uri");
+        let (route, target) = parse_path(&uri).expect("target");
+        assert!(route.sticky);
+        assert!(target.sticky);
+        assert_eq!(target.host, "example.com");
+
+        let uri: Uri = "/ssh/ca/@/example.com".parse().expect("uri");
+        let (route, target) = parse_path(&uri).expect("target");
+        assert!(route.sticky);
+        assert!(target.sticky);
+        assert_eq!(route.protocol, Some(Protocol::Ssh));
+        assert_eq!(route.region.as_deref(), Some("CA"));
+        assert_eq!(target.host, "example.com");
+
+        let uri: Uri = "/@/ca/example.com".parse().expect("uri");
+        let (route, target) = parse_path(&uri).expect("target");
+        assert!(route.sticky);
+        assert_eq!(route.region.as_deref(), Some("CA"));
+        assert_eq!(target.host, "example.com");
+
+        let uri: Uri = "/id/@/example.com".parse().expect("uri");
+        let (route, target) = parse_path(&uri).expect("target");
+        assert!(route.sticky);
+        assert_eq!(route.region.as_deref(), Some("ID"));
+        assert_eq!(target.host, "example.com");
+
+        let uri: Uri = "/@/https://example.com/a".parse().expect("uri");
+        let (route, target) = parse_path(&uri).expect("target");
+        assert!(route.sticky);
+        assert_eq!(target.scheme, "https");
+        assert_eq!(target.host, "example.com");
+        assert_eq!(target.path, "/a");
+
+        let uri: Uri = "/example.com".parse().expect("uri");
+        let (route, target) = parse_path(&uri).expect("target");
+        assert!(!route.sticky);
+        assert!(!target.sticky);
     }
 
     #[test]

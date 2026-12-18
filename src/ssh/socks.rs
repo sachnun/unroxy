@@ -5,19 +5,19 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::ssh::Inner;
 
-pub async fn serve(listener: TcpListener, inner: Arc<Inner>) {
+pub async fn serve(listener: TcpListener, inner: Arc<Inner>, sticky: bool) {
     loop {
         let Ok((client, _)) = listener.accept().await else {
             return;
         };
         let inner = Arc::clone(&inner);
         tokio::spawn(async move {
-            let _ = handle(client, inner).await;
+            let _ = handle(client, inner, sticky).await;
         });
     }
 }
 
-async fn handle(mut client: TcpStream, inner: Arc<Inner>) -> std::io::Result<()> {
+async fn handle(mut client: TcpStream, inner: Arc<Inner>, sticky: bool) -> std::io::Result<()> {
     let mut greeting = [0u8; 2];
     client.read_exact(&mut greeting).await?;
     if greeting[0] != 0x05 {
@@ -58,7 +58,12 @@ async fn handle(mut client: TcpStream, inner: Arc<Inner>) -> std::io::Result<()>
     client.read_exact(&mut port).await?;
     let port = u16::from_be_bytes(port);
 
-    let Some(session) = inner.pick_session().await else {
+    let session = if sticky {
+        inner.pick_sticky_session(&host).await
+    } else {
+        inner.pick_session().await
+    };
+    let Some(session) = session else {
         client
             .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await?;

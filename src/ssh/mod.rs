@@ -5,10 +5,11 @@ mod socks;
 
 pub use account::{Account, all as accounts, group_by_region};
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
@@ -71,12 +72,20 @@ pub struct Exit {
     pub protocol: String,
 }
 
+#[derive(Default)]
+struct HostSticky {
+    current: Option<Arc<Session>>,
+    banned: HashMap<String, Instant>,
+}
+
 struct Inner {
     region: String,
     target_pool: usize,
     socks_port: AtomicU16,
+    sticky_socks_port: AtomicU16,
     sessions: RwLock<Vec<Arc<Session>>>,
     exits: RwLock<LruCache<String, Exit>>,
+    host_sticky: RwLock<LruCache<String, HostSticky>>,
     accounts: Vec<Arc<Account>>,
     account_not_before: Vec<AtomicU64>,
     account_failures: Vec<AtomicU64>,
@@ -92,17 +101,20 @@ struct Inner {
 }
 
 impl Inner {
+    fn open_sessions(&self) -> Vec<Arc<Session>> {
+        self.sessions
+            .read()
+            .expect("sessions lock")
+            .iter()
+            .filter(|session| !session.closed())
+            .cloned()
+            .collect()
+    }
+
     async fn pick_session(&self) -> Option<Arc<Session>> {
         let deadline = tokio::time::Instant::now() + PICK_TIMEOUT;
         loop {
-            let open: Vec<Arc<Session>> = self
-                .sessions
-                .read()
-                .expect("sessions lock")
-                .iter()
-                .filter(|session| !session.closed())
-                .cloned()
-                .collect();
+            let open = self.open_sessions();
             if !open.is_empty() {
                 let index = self.rotate.fetch_add(1, Ordering::Relaxed) % open.len();
                 return Some(Arc::clone(&open[index]));
@@ -112,6 +124,66 @@ impl Inner {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    async fn pick_sticky_session(&self, host: &str) -> Option<Arc<Session>> {
+        let deadline = tokio::time::Instant::now() + PICK_TIMEOUT;
+        loop {
+            let open = self.open_sessions();
+            if !open.is_empty() {
+                let key = host.to_lowercase();
+                let now = Instant::now();
+                let mut sticky = self.host_sticky.write().expect("sticky lock");
+                if sticky.get(&key).is_none() {
+                    sticky.put(key.clone(), HostSticky::default());
+                }
+                let entry = sticky.get_mut(&key).expect("sticky entry");
+                entry.banned.retain(|_, expiry| *expiry > now);
+                if let Some(current) = entry.current.as_ref()
+                    && !current.closed()
+                    && open.iter().any(|session| Arc::ptr_eq(session, current))
+                    && !entry.banned.contains_key(&current.ip)
+                {
+                    return Some(Arc::clone(current));
+                }
+                let start = self.rotate.fetch_add(1, Ordering::Relaxed) % open.len();
+                let chosen = open
+                    .iter()
+                    .cycle()
+                    .skip(start)
+                    .take(open.len())
+                    .find(|session| !entry.banned.contains_key(&session.ip))
+                    .cloned();
+                if let Some(session) = chosen {
+                    entry.current = Some(Arc::clone(&session));
+                    return Some(session);
+                }
+                return None;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    fn rotate_sticky(&self, host: &str) -> bool {
+        let key = host.to_lowercase();
+        let now = Instant::now();
+        let mut sticky = self.host_sticky.write().expect("sticky lock");
+        if sticky.get(&key).is_none() {
+            sticky.put(key.clone(), HostSticky::default());
+        }
+        let entry = sticky.get_mut(&key).expect("sticky entry");
+        if let Some(current) = entry.current.take() {
+            entry
+                .banned
+                .insert(current.ip.clone(), now + crate::config::STICKY_COOLDOWN);
+        }
+        entry.banned.retain(|_, expiry| *expiry > now);
+        self.open_sessions()
+            .iter()
+            .any(|session| !entry.banned.contains_key(&session.ip))
     }
 
     fn record_exit(&self, host: &str, session: &Session) {
@@ -153,19 +225,17 @@ impl Tunnel {
         let accounts: Vec<Arc<Account>> = accounts.into_iter().map(Arc::new).collect();
         let account_count = accounts.len();
 
-        let (socks_port, socks_listener) = {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-            listener.set_nonblocking(true)?;
-            let port = listener.local_addr()?.port();
-            (port, tokio::net::TcpListener::from_std(listener)?)
-        };
+        let (socks_port, socks_listener) = bind_listener()?;
+        let (sticky_socks_port, sticky_socks_listener) = bind_listener()?;
 
         let inner = Arc::new(Inner {
             region: config.region.clone(),
             target_pool: config.pool_size.max(1) as usize,
             socks_port: AtomicU16::new(socks_port),
+            sticky_socks_port: AtomicU16::new(sticky_socks_port),
             sessions: RwLock::new(Vec::new()),
             exits: RwLock::new(LruCache::new(exit_cache_capacity())),
+            host_sticky: RwLock::new(LruCache::new(exit_cache_capacity())),
             accounts,
             account_not_before: (0..account_count).map(|_| AtomicU64::new(0)).collect(),
             account_failures: (0..account_count).map(|_| AtomicU64::new(0)).collect(),
@@ -186,7 +256,12 @@ impl Tunnel {
 
         let manager = tokio::spawn(manage(Arc::clone(&inner)));
         inner.tasks.lock().expect("tasks lock").extend([
-            tokio::spawn(socks::serve(socks_listener, Arc::clone(&inner))),
+            tokio::spawn(socks::serve(socks_listener, Arc::clone(&inner), false)),
+            tokio::spawn(socks::serve(
+                sticky_socks_listener,
+                Arc::clone(&inner),
+                true,
+            )),
             manager,
         ]);
 
@@ -200,8 +275,10 @@ impl Tunnel {
                 region: region.to_string(),
                 target_pool,
                 socks_port: AtomicU16::new(0),
+                sticky_socks_port: AtomicU16::new(0),
                 sessions: RwLock::new(Vec::new()),
                 exits: RwLock::new(LruCache::new(exit_cache_capacity())),
+                host_sticky: RwLock::new(LruCache::new(exit_cache_capacity())),
                 accounts: Vec::new(),
                 account_not_before: Vec::new(),
                 account_failures: Vec::new(),
@@ -256,6 +333,18 @@ impl Tunnel {
         format!("socks5h://{}", self.socks_addr())
     }
 
+    pub fn sticky_proxy_url(&self) -> Option<String> {
+        let port = self.inner.sticky_socks_port.load(Ordering::Relaxed);
+        if port == 0 {
+            return None;
+        }
+        Some(format!("socks5h://127.0.0.1:{port}"))
+    }
+
+    pub fn sticky_rotate(&self, host: &str) -> bool {
+        self.inner.rotate_sticky(host)
+    }
+
     pub fn terminate(&self, count: usize) {
         self.inner
             .terminate_pending
@@ -295,6 +384,13 @@ impl Drop for Tunnel {
 
 fn exit_cache_capacity() -> NonZeroUsize {
     NonZeroUsize::new(EXIT_CACHE_ENTRIES).expect("non-zero cache capacity")
+}
+
+fn bind_listener() -> Result<(u16, tokio::net::TcpListener), std::io::Error> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    Ok((port, tokio::net::TcpListener::from_std(listener)?))
 }
 
 async fn manage(inner: Arc<Inner>) {

@@ -58,6 +58,14 @@ impl Tunnel for SshTunnel {
         Some(SshTunnel::proxy_url(self))
     }
 
+    fn sticky_proxy_url(&self) -> Option<String> {
+        SshTunnel::sticky_proxy_url(self)
+    }
+
+    fn sticky_rotate(&self, host: &str) -> bool {
+        SshTunnel::sticky_rotate(self, host)
+    }
+
     fn dial<'a>(
         &'a self,
         host: &'a str,
